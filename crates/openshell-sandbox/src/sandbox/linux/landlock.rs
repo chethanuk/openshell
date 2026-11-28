@@ -1132,6 +1132,47 @@ mod tests {
     }
 
     #[test]
+    fn prepare_best_effort_var_tmp_fails_only_when_it_is_a_mutable_symlink() {
+        // /var/tmp is a default read_write path. A real directory prepares as
+        // usual; only a symlink beneath a workload-modifiable directory aborts
+        // startup, and best_effort does not relax that.
+        if !matches!(probe_availability(), LandlockAvailability::Available { .. }) {
+            return;
+        }
+        for (layout, symlinked, should_abort) in
+            [("directory", false, false), ("symlink", true, true)]
+        {
+            for mode in [PathOpenMode::CurrentUser, PathOpenMode::Privileged] {
+                // The tempdir is owned by the test user: a workload-modifiable ancestor.
+                let root = tempfile::tempdir().unwrap();
+                let tmp = root.path().join("tmp");
+                std::fs::create_dir(&tmp).unwrap();
+                let var_tmp = root.path().join("var-tmp");
+                if symlinked {
+                    std::os::unix::fs::symlink(&tmp, &var_tmp).unwrap();
+                } else {
+                    std::fs::create_dir(&var_tmp).unwrap();
+                }
+                let mut policy = hard_requirement_policy(vec![], vec![tmp, var_tmp]);
+                policy.landlock.compatibility = LandlockCompatibility::BestEffort;
+                let result = prepare_with_path_open_mode(&policy, None, mode);
+                if should_abort {
+                    let error = result.err().expect("mutable /var/tmp symlink must abort");
+                    assert!(
+                        error.to_string().contains("workload-modifiable"),
+                        "{layout}: {error}"
+                    );
+                } else {
+                    assert!(
+                        matches!(result, Ok(Some(_))),
+                        "{layout} /var/tmp should prepare"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn prepare_zero_usable_paths_never_uses_best_effort_fallback() {
         if !matches!(probe_availability(), LandlockAvailability::Available { .. }) {
             return;
