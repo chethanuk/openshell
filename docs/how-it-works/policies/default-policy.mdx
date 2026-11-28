@@ -36,8 +36,12 @@ grants read-only access to these paths:
 - `/etc`
 - `/var/log`
 
-It grants read-write access to `/tmp` and `/dev/null`. Landlock user-policy
-compatibility is `best_effort`.
+It grants read-write access to `/tmp`, `/var/tmp`, and `/dev/null`. `/var/tmp`
+is included because SQLite may use it for temporary files when `SQLITE_TMPDIR`
+and `TMPDIR` are unset. Landlock user-policy compatibility is `best_effort`.
+If the image makes `/var/tmp` a symlink inside a directory the workload can
+modify, sandbox startup fails, the same as for any other policy path. A real
+`/var/tmp` directory, or a symlink under a root-owned `/var`, is not affected.
 
 ## Default Network Access
 
