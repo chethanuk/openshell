@@ -776,6 +776,64 @@ mod tests {
     }
 
     #[test]
+    fn log_tail_stays_within_byte_budget_and_keeps_the_newest_event() {
+        // Literal, so the test also compiles where the cap constant is absent.
+        const BUDGET: usize = 512 * 1024;
+        let cost =
+            |e: &CursoredEvent| size_of::<CursoredEvent>() + prost::Message::encoded_len(&e.event);
+        // (name, message sizes in publish order)
+        let cases: [(&str, Vec<usize>); 4] = [
+            ("2000 short lines", vec![100; 2000]),
+            ("2000 4 KiB lines", vec![4 * 1024; 2000]),
+            ("2 MiB line then a small one", vec![2 * 1024 * 1024, 5]),
+            ("one 2 MiB line alone", vec![2 * 1024 * 1024]),
+        ];
+        for (name, sizes) in cases {
+            let bus = TracingLogBus::new();
+            for (i, size) in sizes.iter().enumerate() {
+                let mut line = make_log_event("sb", &"x".repeat(*size));
+                line.target = i.to_string();
+                bus.publish_external(line);
+            }
+            let tail = match bus.tail_after("sb", 0) {
+                Ok(events) => events,
+                // Trimmed history is reported as a gap; resume from the oldest kept event.
+                Err(gap) => bus
+                    .tail_after("sb", gap.oldest_available - 1)
+                    .expect("resume from the oldest kept event"),
+            };
+            let held: usize = tail.iter().map(cost).sum();
+            let newest = tail.last().expect("tail is never empty after a publish");
+            let Some(openshell_core::proto::sandbox_stream_event::Payload::Log(log)) =
+                &newest.event.payload
+            else {
+                panic!("{name}: newest event is not a log line");
+            };
+            assert_eq!(
+                log.target,
+                (sizes.len() - 1).to_string(),
+                "{name}: newest kept"
+            );
+            assert!(
+                held <= BUDGET || tail.len() == 1,
+                "{name}: tail holds {held} bytes in {} events",
+                tail.len()
+            );
+        }
+    }
+
+    #[test]
+    fn log_tail_line_cap_still_trims_small_entries() {
+        let mut per = PerSandbox::new();
+        for seq in 1..=10 {
+            per.push(cursored(seq), 3);
+        }
+        let seqs: Vec<u64> = per.tail(usize::MAX).iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, [8, 9, 10]);
+        assert_eq!(per.last_trimmed_seq, 7);
+    }
+
+    #[test]
     fn tail_after_impl_empty_tail_returns_empty() {
         let tail = VecDeque::new();
         // Nothing trimmed (last_trimmed_seq = 0): any cursor is serviceable.
