@@ -37,7 +37,9 @@ grants read-only access to these paths:
 - `/var/log`
 
 It grants read-write access to `/tmp` and `/dev/null`. Landlock user-policy
-compatibility is `best_effort`.
+compatibility is `best_effort`. Because `/var/tmp` stays read-only, the sandbox
+sets `TMPDIR=/tmp` for workloads when neither the image nor the sandbox
+environment sets it.
 
 ## Default Network Access
 

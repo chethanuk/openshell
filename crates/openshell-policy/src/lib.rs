@@ -3761,6 +3761,28 @@ network_policies:
     }
 
     #[test]
+    fn restrictive_default_grants_exactly_tmp_and_dev_null_for_writing() {
+        let fs = restrictive_default_policy()
+            .filesystem
+            .expect("must have filesystem policy");
+        // Workload temp files go to /tmp through the sandbox's TMPDIR
+        // default; shared directories such as /var/tmp stay read-only.
+        assert_eq!(fs.read_write, ["/tmp", "/dev/null"]);
+        assert_eq!(
+            fs.read_only,
+            [
+                "/bin",
+                "/usr",
+                "/lib",
+                "/proc",
+                "/dev/urandom",
+                "/etc",
+                "/var/log"
+            ]
+        );
+    }
+
+    #[test]
     fn restrictive_default_omits_process_identity() {
         let policy = restrictive_default_policy();
         assert!(policy.process.is_none());
