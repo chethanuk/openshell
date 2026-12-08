@@ -254,6 +254,11 @@ fn apply_canonical_process_environment(
             cmd.env(key, value);
         }
     }
+    // Without TMPDIR, SQLite and similar tools fall back to /var/tmp, which
+    // the default policy does not grant. An image or declared TMPDIR wins.
+    if !user_environment.contains_key("TMPDIR") && std::env::var_os("TMPDIR").is_none() {
+        cmd.env("TMPDIR", "/tmp");
+    }
 }
 
 static BOUNDARY_USER_ENVIRONMENT: OnceLock<HashMap<String, String>> = OnceLock::new();
@@ -1169,7 +1174,7 @@ impl From<std::process::ExitStatus> for ProcessStatus {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(unix)]
     use nix::sys::wait::{WaitStatus, waitpid};
@@ -1241,7 +1246,7 @@ mod tests {
     /// touching the harness process. Returns `true` in the parent once the
     /// child passed, and `false` in the child, which then runs the test body.
     #[cfg(unix)]
-    fn run_in_isolated_child(marker: &str, test_path: &str, env: &[(&str, String)]) -> bool {
+    pub fn run_in_isolated_child(marker: &str, test_path: &str, env: &[(&str, String)]) -> bool {
         if std::env::var_os(marker).is_some() {
             return false;
         }
@@ -1249,11 +1254,12 @@ mod tests {
         command
             .args(["--exact", test_path, "--nocapture"])
             .env(marker, "1");
-        // A harness that exports OTLP endpoints must not look like an image
-        // that ships one.
+        // A harness that exports OTLP endpoints or TMPDIR must not look like
+        // an image that ships one.
         for key in [
             openshell_core::sandbox_env::OTEL_EXPORTER_OTLP_ENDPOINT,
             openshell_core::sandbox_env::OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+            "TMPDIR",
         ] {
             command.env_remove(key);
         }
@@ -2198,5 +2204,142 @@ mod tests {
             );
         }
         assert!(stdout.contains("PATH=/usr/bin:/bin"));
+    }
+
+    /// Composes the canonical process environment exactly as production does
+    /// (inherited sandbox environment, no `env_clear`) and returns the
+    /// workload's `TMPDIR`.
+    #[cfg(unix)]
+    fn canonical_tmpdir(declared: HashMap<String, String>) -> Option<String> {
+        let current_user = User::from_uid(nix::unistd::geteuid()).unwrap().unwrap();
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some(current_user.name),
+            run_as_group: None,
+        });
+        let mut cmd = Command::new("/usr/bin/env");
+        cmd.stdout(StdStdio::piped());
+        compose_canonical_process_environment(
+            &mut cmd,
+            &policy,
+            &ResolvedWorkspace::default(),
+            false,
+            &declared,
+            &HashMap::new(),
+            None,
+            child_env::TlsEnvironmentMode::Override,
+            false,
+        );
+        probe_environment(cmd).remove("TMPDIR")
+    }
+
+    /// `sqlite3` and other tools fall back to `/var/tmp` when `TMPDIR` is unset,
+    /// and the default policy does not grant `/var/tmp`, so the sandbox
+    /// points `TMPDIR` at `/tmp` unless the caller chose a value.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_process_defaults_tmpdir_unless_declared() {
+        if run_in_isolated_child(
+            "OPENSHELL_TEST_TMPDIR_DEFAULT_CHILD",
+            "process::tests::canonical_process_defaults_tmpdir_unless_declared",
+            &[],
+        ) {
+            return;
+        }
+        for (name, declared, expected) in [
+            ("unset", HashMap::new(), "/tmp"),
+            (
+                "declared",
+                HashMap::from([("TMPDIR".to_string(), "/sandbox/tmp".to_string())]),
+                "/sandbox/tmp",
+            ),
+        ] {
+            assert_eq!(
+                canonical_tmpdir(declared).as_deref(),
+                Some(expected),
+                "case {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_process_keeps_image_tmpdir() {
+        if run_in_isolated_child(
+            "OPENSHELL_TEST_TMPDIR_IMAGE_CHILD",
+            "process::tests::canonical_process_keeps_image_tmpdir",
+            &[("TMPDIR", "/image/tmp".into())],
+        ) {
+            return;
+        }
+        assert_eq!(
+            canonical_tmpdir(HashMap::new()).as_deref(),
+            Some("/image/tmp")
+        );
+    }
+
+    /// A workload that leaves `TMPDIR` alone runs `sqlite3` temp-file work
+    /// (temp tables, sort spills, `VACUUM`) under the stock default policy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_process_runs_sqlite_temp_files_under_default_policy() {
+        use crate::sandbox::linux::test_support::{
+            SQLITE_TEMP_FILE_WORKLOAD_OUTPUT, sqlite_temp_file_workload, sqlite3,
+            under_restrictive_default_policy,
+        };
+        if run_in_isolated_child(
+            "OPENSHELL_TEST_TMPDIR_SQLITE_CHILD",
+            "process::tests::canonical_process_runs_sqlite_temp_files_under_default_policy",
+            &[],
+        ) {
+            return;
+        }
+        let Some(sqlite3) = sqlite3() else {
+            eprintln!("skipping: no sqlite3 CLI under /usr/bin or /bin");
+            return;
+        };
+        let workdir = tempfile::tempdir().unwrap();
+        let current_user = User::from_uid(nix::unistd::geteuid()).unwrap().unwrap();
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some(current_user.name),
+            run_as_group: None,
+        });
+        let mut cmd = Command::new(sqlite3);
+        cmd.arg("-bail")
+            .arg(workdir.path().join("workload.db"))
+            .arg(sqlite_temp_file_workload())
+            .current_dir(workdir.path())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped());
+        compose_canonical_process_environment(
+            &mut cmd,
+            &policy,
+            &ResolvedWorkspace::default(),
+            false,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            child_env::TlsEnvironmentMode::Override,
+            false,
+        );
+        let Some(output) = under_restrictive_default_policy(workdir.path(), move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move { cmd.output().await })
+                .expect("run sqlite3")
+        }) else {
+            eprintln!("skipping: Landlock ABI v3 is unavailable");
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "sqlite3 failed under the default policy: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            SQLITE_TEMP_FILE_WORKLOAD_OUTPUT
+        );
     }
 }

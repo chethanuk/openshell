@@ -193,6 +193,67 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Runs `body` on a thread restricted by the Landlock ruleset of the
+    /// stock `restrictive_default_policy()`, with `workdir` as the
+    /// workspace. Children spawned by `body` inherit the restriction.
+    /// Returns `None` when the kernel lacks the Landlock ABI the sandbox
+    /// requires.
+    pub fn under_restrictive_default_policy<T: Send + 'static>(
+        workdir: &std::path::Path,
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        if super::landlock::require_abi().is_err() {
+            return None;
+        }
+        let policy = SandboxPolicy::try_from(openshell_policy::restrictive_default_policy())
+            .expect("convert the default policy");
+        let workdir = workdir.to_str().expect("UTF-8 workdir").to_owned();
+        let result = std::thread::spawn(move || {
+            let prepared = super::landlock::prepare_current_user(&policy, Some(&workdir))
+                .expect("prepare the default ruleset")
+                .expect("the default policy has filesystem rules");
+            assert!(matches!(
+                super::landlock::enforce(prepared).expect("enforce the default ruleset"),
+                super::landlock::LandlockOutcome::Enforced
+            ));
+            body()
+        })
+        .join()
+        .expect("restricted thread");
+        Some(result)
+    }
+
+    /// The `sqlite3` CLI from a path the default policy can read, if the
+    /// host has one.
+    pub fn sqlite3() -> Option<&'static str> {
+        ["/usr/bin/sqlite3", "/bin/sqlite3"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+    }
+
+    /// Three rounds of the `sqlite3` work that needs temporary files: a temp
+    /// table too large for a tiny page cache, a sort over it, and `VACUUM`.
+    pub fn sqlite_temp_file_workload() -> String {
+        use std::fmt::Write as _;
+        let mut sql = String::from("PRAGMA temp_store=FILE; PRAGMA cache_size=8;");
+        for round in 1..=3 {
+            write!(
+                sql,
+                "CREATE TEMP TABLE r{round}(a INTEGER, b TEXT);\
+                 WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 50000) \
+                 INSERT INTO r{round} SELECT i, hex(randomblob(16)) FROM c;\
+                 SELECT 'round', {round}, count(*) FROM (SELECT b FROM r{round} ORDER BY b);\
+                 VACUUM;"
+            )
+            .expect("write to a String");
+        }
+        sql
+    }
+
+    /// The output of [`sqlite_temp_file_workload`] when every round finished.
+    pub const SQLITE_TEMP_FILE_WORKLOAD_OUTPUT: &str =
+        "round|1|50000\nround|2|50000\nround|3|50000\n";
+
     /// Compile a filter that makes `landlock_restrict_self` fail with EPERM,
     /// so `enforce` takes its degradation path on a Landlock-capable host.
     pub fn build_restrict_self_blocking_filter() -> seccompiler::BpfProgram {
@@ -540,5 +601,54 @@ mod tests {
             status.success(),
             "isolated fresh-process enforce emission test failed"
         );
+    }
+
+    /// The default policy grants `/tmp` and nothing else system-wide for
+    /// writing. Shared temp directories stay unwritable so a workload cannot
+    /// leave files where other tenants or a later boot would find them.
+    #[test]
+    fn default_policy_keeps_shared_temp_directories_unwritable() {
+        let workdir = tempfile::tempdir().unwrap();
+        let outcome = test_support::under_restrictive_default_policy(workdir.path(), || {
+            let create = |dir: &str| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(
+                        std::path::Path::new(dir)
+                            .join(format!("openshell-boundary-probe-{}", std::process::id())),
+                    )
+                    .map(|_| ())
+            };
+            let tmp = create("/tmp");
+            let denied = ["/var/tmp", "/usr/tmp", "/"]
+                .into_iter()
+                // A symlink such as /usr/tmp -> /tmp is not a separate directory.
+                .filter(|dir| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
+                .map(|dir| (dir, create(dir).map_err(|error| error.kind())))
+                .collect::<Vec<_>>();
+            (tmp, denied)
+        });
+        let Some((tmp, denied)) = outcome else {
+            eprintln!("skipping: Landlock ABI v3 is unavailable");
+            return;
+        };
+        for dir in ["/tmp", "/var/tmp", "/usr/tmp", "/"] {
+            let _ = std::fs::remove_file(
+                std::path::Path::new(dir)
+                    .join(format!("openshell-boundary-probe-{}", std::process::id())),
+            );
+        }
+        assert!(tmp.is_ok(), "/tmp must stay writable: {tmp:?}");
+        for (dir, result) in denied {
+            assert!(
+                matches!(
+                    result,
+                    Err(std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::ReadOnlyFilesystem)
+                ),
+                "{dir} must stay unwritable under the default policy: {result:?}"
+            );
+        }
     }
 }
