@@ -40,7 +40,9 @@ grants read-only access to these paths:
 - `/sys/fs/cgroup`
 
 It grants read-write access to `/tmp` and `/dev/null`. Landlock user-policy
-compatibility is `best_effort`.
+compatibility is `best_effort`. Because `/var/tmp` is not writable, the sandbox
+sets `TMPDIR=/tmp` for workloads when neither the image nor the sandbox
+environment sets it.
 
 Read-only `/sys/fs/cgroup` lets cgroup-aware runtimes (such as Rust/Tokio, Go,
 JVM, and Node.js) read container CPU and memory limits instead of falling back
