@@ -254,6 +254,11 @@ fn apply_canonical_process_environment(
             cmd.env(key, value);
         }
     }
+    // Without TMPDIR, SQLite and similar tools fall back to /var/tmp, which
+    // the default policy does not grant. An image or declared TMPDIR wins.
+    if !user_environment.contains_key("TMPDIR") && std::env::var_os("TMPDIR").is_none() {
+        cmd.env("TMPDIR", "/tmp");
+    }
 }
 
 static BOUNDARY_USER_ENVIRONMENT: OnceLock<HashMap<String, String>> = OnceLock::new();
@@ -336,9 +341,12 @@ fn compose_canonical_process_environment(
 }
 
 #[cfg(unix)]
-pub fn harden_child_process() -> Result<()> {
+pub fn harden_child_process() -> std::io::Result<()> {
     use rustix::process::{Resource, Rlimit, setrlimit};
 
+    // Called between fork and exec: errors must stay errno-based and
+    // allocation-free so std's pre_exec error pipe carries the real errno
+    // to the parent instead of the EINVAL fallback for non-os errors.
     setrlimit(
         Resource::Core,
         Rlimit {
@@ -346,13 +354,12 @@ pub fn harden_child_process() -> Result<()> {
             maximum: Some(0),
         },
     )
-    .map_err(|e| miette::miette!("Failed to disable core dumps: {e}"))?;
+    .map_err(std::io::Error::from)?;
 
     #[cfg(target_os = "linux")]
     {
         use rustix::process::{DumpableBehavior, set_dumpable_behavior};
-        set_dumpable_behavior(DumpableBehavior::NotDumpable)
-            .map_err(|e| miette::miette!("Failed to set PR_SET_DUMPABLE=0: {e}"))?;
+        set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(std::io::Error::from)?;
     }
 
     Ok(())
@@ -616,18 +623,37 @@ impl ProcessHandle {
         let prepared_sandbox = prepare_child_sandbox(policy, workspace.root(), &runtime_read_only)
             .map_err(|err| miette::miette!("Failed to prepare sandbox: {err}"))?;
         #[cfg(target_os = "linux")]
-        let mut child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
+        let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
             .map_err(|error| miette::miette!("prepare child self-protection filter: {error}"))?;
+        // Landlock best-effort degradation is reported to this thread over a
+        // CLOEXEC pipe instead of being logged from the forked child.
+        let landlock_report = sandbox::linux::LandlockReportPipe::new()
+            .map_err(|error| miette::miette!("create Landlock report pipe: {error}"))?;
+        let landlock_report_fd = landlock_report.child_fd();
+        #[cfg(target_os = "linux")]
+        let child_install = sandbox::linux::ChildSandboxInstall::new(
+            prepared_sandbox,
+            child_hardening,
+            landlock_report_fd,
+        );
         // Set up process group for signal handling (non-interactive mode only).
         // In interactive mode, we inherit the parent's process group to maintain
         // proper terminal control for shells and interactive programs.
-        // SAFETY: pre_exec runs after fork but before exec in the child process.
-        // setpgid and setns are async-signal-safe and safe to call in this context.
+        // SAFETY: pre_exec runs after fork but before exec in the child of a
+        // multithreaded process. The hook uses raw session/process-group and
+        // TTY syscalls plus harden_child_process (rlimit/prctl), then installs
+        // only parent-prebuilt sandbox state; a best-effort Landlock failure
+        // crosses to the parent as one fixed-size pipe record. The success and
+        // degradation paths allocate nothing and emit no tracing or OCSF; a
+        // hard error returns an errno-based io::Error, which std reports
+        // across the fork pipe without allocating (it forwards the raw errno
+        // and falls back to EINVAL for non-os errors).
         {
-            // Wrap in Option so we can .take() it out of the FnMut closure.
+            // Rebind as mut so the FnMut closure can run the install, which
+            // takes the prepared sandbox out of its Option.
             // pre_exec is only called once (after fork, before exec).
             #[cfg(target_os = "linux")]
-            let mut prepared_sandbox = prepared_sandbox;
+            let mut child_install = child_install;
             #[allow(unsafe_code)]
             // SAFETY: pre_exec only registers the hook; the closure runs
             // post-fork and pre-exec in the child process, never in the
@@ -643,30 +669,32 @@ impl ProcessHandle {
                         return Err(std::io::Error::last_os_error());
                     }
 
-                    harden_child_process().map_err(|err| std::io::Error::other(err.to_string()))?;
+                    harden_child_process()?;
 
                     // Phase 2 (as unprivileged user): Enforce the prepared
-                    // Landlock ruleset via restrict_self() + apply seccomp.
+                    // Landlock ruleset via restrict_self() and install the
+                    // prebuilt seccomp filters.
                     // restrict_self() does not require root.
                     #[cfg(target_os = "linux")]
-                    if let Some(prepared) = prepared_sandbox.take() {
-                        sandbox::linux::enforce_capability_free(prepared, &mut child_hardening)
-                            .map_err(|err| std::io::Error::other(err.to_string()))?;
-                    }
+                    child_install.enforce()?;
 
                     Ok(())
                 });
             }
         }
 
+        // The registry lock is held across spawn and the Landlock report
+        // drain so a child exiting during the drain is registered before
+        // the orphan reaper can consider it.
+        #[cfg(target_os = "linux")]
+        let mut child_registry = managed_children::lock();
         // Name the program in the error: a bare "No such file or directory"
         // here is otherwise indistinguishable from a missing working directory
         // or interpreter, and is a common failure on images that lack the
         // requested shell/binary (e.g. bash on Alpine).
         #[cfg(target_os = "linux")]
-        let mut child_registry = managed_children::lock();
-        #[cfg(target_os = "linux")]
-        let mut child = spawn_command_with_workload_launcher(launcher, cmd)
+        let mut child = landlock_report
+            .spawn_and_drain(|| spawn_command_with_workload_launcher(launcher, cmd))
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to spawn sandbox entrypoint process '{program}'"))?;
         #[cfg(not(target_os = "linux"))]
@@ -781,7 +809,7 @@ impl ProcessHandle {
                         return Err(std::io::Error::last_os_error());
                     }
 
-                    harden_child_process().map_err(|err| std::io::Error::other(err.to_string()))?;
+                    harden_child_process()?;
                     sandbox::apply(&policy, workdir.as_deref())
                         .map_err(|err| std::io::Error::other(err.to_string()))?;
 
@@ -1146,7 +1174,7 @@ impl From<std::process::ExitStatus> for ProcessStatus {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(unix)]
     use nix::sys::wait::{WaitStatus, waitpid};
@@ -1218,7 +1246,7 @@ mod tests {
     /// touching the harness process. Returns `true` in the parent once the
     /// child passed, and `false` in the child, which then runs the test body.
     #[cfg(unix)]
-    fn run_in_isolated_child(marker: &str, test_path: &str, env: &[(&str, String)]) -> bool {
+    pub fn run_in_isolated_child(marker: &str, test_path: &str, env: &[(&str, String)]) -> bool {
         if std::env::var_os(marker).is_some() {
             return false;
         }
@@ -1226,11 +1254,12 @@ mod tests {
         command
             .args(["--exact", test_path, "--nocapture"])
             .env(marker, "1");
-        // A harness that exports OTLP endpoints must not look like an image
-        // that ships one.
+        // A harness that exports OTLP endpoints or TMPDIR must not look like
+        // an image that ships one.
         for key in [
             openshell_core::sandbox_env::OTEL_EXPORTER_OTLP_ENDPOINT,
             openshell_core::sandbox_env::OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
+            "TMPDIR",
         ] {
             command.env_remove(key);
         }
@@ -1754,6 +1783,81 @@ mod tests {
         assert_eq!(probe_hardened_child(dumpable_flag_probe), 0);
     }
 
+    /// `ProcessHandle::spawn` must drain the Landlock report pipe after
+    /// `spawn` returns but before mapping the spawn error, so a failed spawn
+    /// still returns promptly instead of stalling on a never-EOF pipe (the
+    /// drain blocks forever if the parent's write end is never dropped).
+    /// Forcing a real `restrict_self` degradation through this
+    /// public spawn API is not possible — the blocking seccomp filter used
+    /// in the landlock tests can only be installed in a forked child — so
+    /// this pins the closest observable contract: the failed spawn returns
+    /// its entrypoint error rather than hanging. The spawn runs on a
+    /// dedicated thread waited with a channel timeout, so a stalled drain
+    /// fails the test cleanly instead of deadlocking a runtime shutdown.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_spawn_drains_the_landlock_report_pipe_before_returning() {
+        if sandbox::linux::require_landlock_abi().is_err() {
+            return;
+        }
+        let (launcher, listener) =
+            crate::linux::workload_launcher::start().expect("start test workload launcher");
+        std::thread::spawn(move || {
+            while let Ok(notification) = listener.receive() {
+                let syscall = i64::from(notification.syscall);
+                if syscall == libc::SYS_openat || syscall == libc::SYS_openat2 {
+                    let _ = listener.respond_continue(notification.id);
+                } else {
+                    #[cfg(target_arch = "x86_64")]
+                    if syscall == libc::SYS_open {
+                        let _ = listener.respond_continue(notification.id);
+                        continue;
+                    }
+                    let _ = listener.respond_errno(notification.id, libc::EPERM);
+                }
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut policy = policy_with_process(ProcessPolicy::default());
+        policy.filesystem.read_only = vec![root.path().to_path_buf()];
+        policy.landlock = LandlockPolicy {
+            compatibility: openshell_core::policy::LandlockCompatibility::BestEffort,
+        };
+        let provider_env = HashMap::new();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build spawn runtime");
+            let _entered = runtime.enter();
+            let _ = result_tx.send(ProcessHandle::spawn(
+                &launcher,
+                "/definitely/missing/openshell-entrypoint",
+                &[],
+                &ResolvedWorkspace::default(),
+                false,
+                &policy,
+                None,
+                child_env::TlsEnvironmentMode::Override,
+                &provider_env,
+                false,
+            ));
+        });
+        let result = result_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("spawn must return instead of stalling on the Landlock report pipe");
+        let Err(error) = result else {
+            panic!("the missing entrypoint must fail the spawn");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("failed to spawn sandbox entrypoint"),
+            "the error must come from the entrypoint spawn, not an earlier step: {error}"
+        );
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn parse_pids_max_detects_limited_runtime() {
@@ -2100,5 +2204,142 @@ mod tests {
             );
         }
         assert!(stdout.contains("PATH=/usr/bin:/bin"));
+    }
+
+    /// Composes the canonical process environment exactly as production does
+    /// (inherited sandbox environment, no `env_clear`) and returns the
+    /// workload's `TMPDIR`.
+    #[cfg(unix)]
+    fn canonical_tmpdir(declared: HashMap<String, String>) -> Option<String> {
+        let current_user = User::from_uid(nix::unistd::geteuid()).unwrap().unwrap();
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some(current_user.name),
+            run_as_group: None,
+        });
+        let mut cmd = Command::new("/usr/bin/env");
+        cmd.stdout(StdStdio::piped());
+        compose_canonical_process_environment(
+            &mut cmd,
+            &policy,
+            &ResolvedWorkspace::default(),
+            false,
+            &declared,
+            &HashMap::new(),
+            None,
+            child_env::TlsEnvironmentMode::Override,
+            false,
+        );
+        probe_environment(cmd).remove("TMPDIR")
+    }
+
+    /// `sqlite3` and other tools fall back to `/var/tmp` when `TMPDIR` is unset,
+    /// and the default policy does not grant `/var/tmp`, so the sandbox
+    /// points `TMPDIR` at `/tmp` unless the caller chose a value.
+    #[cfg(unix)]
+    #[test]
+    fn canonical_process_defaults_tmpdir_unless_declared() {
+        if run_in_isolated_child(
+            "OPENSHELL_TEST_TMPDIR_DEFAULT_CHILD",
+            "process::tests::canonical_process_defaults_tmpdir_unless_declared",
+            &[],
+        ) {
+            return;
+        }
+        for (name, declared, expected) in [
+            ("unset", HashMap::new(), "/tmp"),
+            (
+                "declared",
+                HashMap::from([("TMPDIR".to_string(), "/sandbox/tmp".to_string())]),
+                "/sandbox/tmp",
+            ),
+        ] {
+            assert_eq!(
+                canonical_tmpdir(declared).as_deref(),
+                Some(expected),
+                "case {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_process_keeps_image_tmpdir() {
+        if run_in_isolated_child(
+            "OPENSHELL_TEST_TMPDIR_IMAGE_CHILD",
+            "process::tests::canonical_process_keeps_image_tmpdir",
+            &[("TMPDIR", "/image/tmp".into())],
+        ) {
+            return;
+        }
+        assert_eq!(
+            canonical_tmpdir(HashMap::new()).as_deref(),
+            Some("/image/tmp")
+        );
+    }
+
+    /// A workload that leaves `TMPDIR` alone runs `sqlite3` temp-file work
+    /// (temp tables, sort spills, `VACUUM`) under the stock default policy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canonical_process_runs_sqlite_temp_files_under_default_policy() {
+        use crate::sandbox::linux::test_support::{
+            SQLITE_TEMP_FILE_WORKLOAD_OUTPUT, sqlite_temp_file_workload, sqlite3,
+            under_restrictive_default_policy,
+        };
+        if run_in_isolated_child(
+            "OPENSHELL_TEST_TMPDIR_SQLITE_CHILD",
+            "process::tests::canonical_process_runs_sqlite_temp_files_under_default_policy",
+            &[],
+        ) {
+            return;
+        }
+        let Some(sqlite3) = sqlite3() else {
+            eprintln!("skipping: no sqlite3 CLI under /usr/bin or /bin");
+            return;
+        };
+        let workdir = tempfile::tempdir().unwrap();
+        let current_user = User::from_uid(nix::unistd::geteuid()).unwrap().unwrap();
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some(current_user.name),
+            run_as_group: None,
+        });
+        let mut cmd = Command::new(sqlite3);
+        cmd.arg("-bail")
+            .arg(workdir.path().join("workload.db"))
+            .arg(sqlite_temp_file_workload())
+            .current_dir(workdir.path())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped());
+        compose_canonical_process_environment(
+            &mut cmd,
+            &policy,
+            &ResolvedWorkspace::default(),
+            false,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            child_env::TlsEnvironmentMode::Override,
+            false,
+        );
+        let Some(output) = under_restrictive_default_policy(workdir.path(), move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move { cmd.output().await })
+                .expect("run sqlite3")
+        }) else {
+            eprintln!("skipping: Landlock ABI v3 is unavailable");
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "sqlite3 failed under the default policy: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            SQLITE_TEMP_FILE_WORKLOAD_OUTPUT
+        );
     }
 }

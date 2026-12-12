@@ -175,13 +175,17 @@ impl LocalBoundaryExec {
         let (session_user, session_home) =
             crate::process::session_user_and_home(&self.policy, effective_workdir);
         let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+        // Without TMPDIR, SQLite and similar tools fall back to /var/tmp,
+        // which the default policy does not grant. An image TMPDIR wins.
+        let tmpdir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
         command
             .env_clear()
             .env(openshell_core::sandbox_env::SANDBOX, "1")
             .env("HOME", session_home)
             .env("USER", session_user)
             .env("PATH", path)
-            .env("TERM", if spec.pty { "xterm-256color" } else { "dumb" });
+            .env("TERM", if spec.pty { "xterm-256color" } else { "dumb" })
+            .env("TMPDIR", tmpdir);
         if let Some(shell) = openshell_core::shell::find_login_shell() {
             command.env("SHELL", shell);
         }
@@ -241,6 +245,7 @@ impl LocalBoundaryExec {
     fn spawn_piped(&self, spec: &ExecSpec) -> Result<SpawnedExec, BackendError> {
         self.runtime.ensure_active()?;
         let mut command = self.command(spec)?;
+        let program = command.get_program().to_string_lossy().into_owned();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -251,23 +256,32 @@ impl LocalBoundaryExec {
         #[cfg(target_os = "linux")]
         let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
             .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
+            .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report_fd = landlock_report.child_fd();
         crate::pty::install_dedicated_process_group(&mut command);
         crate::pty::install_pre_exec_no_pty(
             &mut command,
             self.policy.clone(),
             effective_workdir.map(str::to_string),
             #[cfg(target_os = "linux")]
-            prepared,
-            #[cfg(target_os = "linux")]
-            child_hardening,
+            crate::sandbox::linux::ChildSandboxInstall::new(
+                prepared,
+                child_hardening,
+                landlock_report_fd,
+            ),
         )
         .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(target_os = "linux")]
         let mut child_registry = crate::managed_children::lock();
         #[cfg(target_os = "linux")]
-        let mut child =
-            crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
-                .map_err(|error| BackendError::Process(error.to_string()))?;
+        let mut child = landlock_report
+            .spawn_and_drain(|| {
+                crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
+            })
+            .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(not(target_os = "linux"))]
         let mut child = command
             .spawn()
@@ -333,6 +347,7 @@ impl LocalBoundaryExec {
         let process = Arc::new(LocalExecProcess::new(
             child,
             pid,
+            &program,
             self.runtime.clone(),
             process_terminal,
             signal_lock,
@@ -382,6 +397,7 @@ impl LocalBoundaryExec {
             .try_clone()
             .map_err(|error| BackendError::Process(error.to_string()))?;
         let mut command = self.command(spec)?;
+        let program = command.get_program().to_string_lossy().into_owned();
         command.stdin(stdin).stdout(stdout).stderr(slave);
         let effective_workdir = spec.workdir.as_deref().or(self.base_workdir.as_deref());
         #[cfg(target_os = "linux")]
@@ -389,23 +405,32 @@ impl LocalBoundaryExec {
         #[cfg(target_os = "linux")]
         let child_hardening = crate::linux::child_seccomp::prepare(std::process::id())
             .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report = crate::sandbox::linux::LandlockReportPipe::new()
+            .map_err(|error| BackendError::Process(error.to_string()))?;
+        #[cfg(target_os = "linux")]
+        let landlock_report_fd = landlock_report.child_fd();
         crate::pty::install_pre_exec(
             &mut command,
             self.policy.clone(),
             effective_workdir.map(str::to_string),
             slave_fd,
             #[cfg(target_os = "linux")]
-            prepared,
-            #[cfg(target_os = "linux")]
-            child_hardening,
+            crate::sandbox::linux::ChildSandboxInstall::new(
+                prepared,
+                child_hardening,
+                landlock_report_fd,
+            ),
         )
         .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(target_os = "linux")]
         let mut child_registry = crate::managed_children::lock();
         #[cfg(target_os = "linux")]
-        let mut child =
-            crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
-                .map_err(|error| BackendError::Process(error.to_string()))?;
+        let mut child = landlock_report
+            .spawn_and_drain(|| {
+                crate::process::spawn_std_command_with_workload_launcher(&self.launcher, command)
+            })
+            .map_err(|error| BackendError::Process(error.to_string()))?;
         #[cfg(not(target_os = "linux"))]
         let mut child = command
             .spawn()
@@ -432,6 +457,7 @@ impl LocalBoundaryExec {
         let process = Arc::new(LocalExecProcess::new(
             child,
             pid,
+            &program,
             self.runtime.clone(),
             process_terminal,
             signal_lock,
@@ -702,6 +728,7 @@ impl LocalExecProcess {
     fn new(
         child: Child,
         pid: u32,
+        program: &str,
         runtime: Arc<crate::boundary_io::BoundaryRuntimeState>,
         terminal: Arc<std::sync::atomic::AtomicBool>,
         signal_lock: Arc<std::sync::Mutex<()>>,
@@ -716,6 +743,7 @@ impl LocalExecProcess {
         let registration_terminal = terminal.clone();
         #[cfg(target_os = "linux")]
         let signal_lock_for_wait = signal_lock.clone();
+        let launched = crate::process_events::record_launch(pid, program);
         tokio::spawn(async move {
             let waited = tokio::task::spawn_blocking(move || {
                 let mut child = child;
@@ -760,6 +788,13 @@ impl LocalExecProcess {
                 }
                 BoundaryExitStatus::Exited(status.code().unwrap_or(1))
             });
+            match (&launched, &waited) {
+                (Some(launched), Ok(status)) => launched.record_exit((*status).into()),
+                (Some(_), Err(error)) => {
+                    tracing::warn!(pid, %error, "exec exit status unavailable; no exit event recorded");
+                }
+                (None, _) => {}
+            }
             runtime_for_wait.unregister_process_group(pid, &registration_terminal);
             if let Ok(mut slot) = result_for_wait.lock() {
                 *slot = Some(waited);
@@ -831,6 +866,13 @@ mod tests {
     }
 
     fn executor_with_relay(otlp_relay_active: bool) -> LocalBoundaryExec {
+        executor_with(otlp_relay_active, HashMap::new())
+    }
+
+    fn executor_with(
+        otlp_relay_active: bool,
+        user_environment: HashMap<String, String>,
+    ) -> LocalBoundaryExec {
         let (launcher, listener) =
             crate::linux::workload_launcher::start().expect("start test workload launcher");
         std::thread::spawn(move || {
@@ -864,7 +906,7 @@ mod tests {
                 HashMap::new(),
                 HashMap::new(),
             ),
-            HashMap::new(),
+            user_environment,
             crate::boundary_io::BoundaryRuntimeState::new(),
             otlp_relay_active,
             launcher,
@@ -1019,6 +1061,132 @@ mod tests {
                 "{key} injected without a relay"
             );
         }
+    }
+
+    /// `sqlite3` and other tools fall back to `/var/tmp` when `TMPDIR` is unset,
+    /// and the default policy does not grant `/var/tmp`. Exec sessions start
+    /// from a cleared environment, so they get the image's `TMPDIR`, or `/tmp`
+    /// without one, unless the creation request or this exec sets it.
+    #[test]
+    fn exec_children_default_tmpdir_unless_the_session_sets_it() {
+        const CHILD: &str = "OPENSHELL_TEST_EXEC_TMPDIR_CHILD";
+        const TEST: &str =
+            "boundary_exec::tests::exec_children_default_tmpdir_unless_the_session_sets_it";
+        // The image ENV reaches the supervisor's own environment, so each
+        // image value needs its own process.
+        if crate::process::tests::run_in_isolated_child(CHILD, TEST, &[]) {
+            crate::process::tests::run_in_isolated_child(
+                CHILD,
+                TEST,
+                &[("TMPDIR", "/image/tmp".into())],
+            );
+            return;
+        }
+        let image_tmpdir = std::env::var("TMPDIR").ok();
+        let creation = |value: Option<&str>| {
+            value.map_or_else(HashMap::new, |value| {
+                HashMap::from([("TMPDIR".to_string(), value.to_string())])
+            })
+        };
+        for (name, image, creation_tmpdir, exec_tmpdir, expected) in [
+            ("unset", None, None, None, "/tmp"),
+            (
+                "creation request",
+                None,
+                Some("/creation/tmp"),
+                None,
+                "/creation/tmp",
+            ),
+            (
+                "exec",
+                None,
+                Some("/creation/tmp"),
+                Some("/exec/tmp"),
+                "/exec/tmp",
+            ),
+            ("image", Some("/image/tmp"), None, None, "/image/tmp"),
+            (
+                "creation request over image",
+                Some("/image/tmp"),
+                Some("/creation/tmp"),
+                None,
+                "/creation/tmp",
+            ),
+            (
+                "exec over image",
+                Some("/image/tmp"),
+                None,
+                Some("/exec/tmp"),
+                "/exec/tmp",
+            ),
+        ] {
+            if image != image_tmpdir.as_deref() {
+                continue;
+            }
+            let command = executor_with(true, creation(creation_tmpdir))
+                .command(&ExecSpec {
+                    program: "/bin/true".to_string(),
+                    args: Vec::new(),
+                    shell: None,
+                    runtime_helper: None,
+                    env: exec_tmpdir
+                        .map(|value| vec![("TMPDIR".to_string(), value.to_string())])
+                        .unwrap_or_default(),
+                    workdir: None,
+                    pty: false,
+                })
+                .expect("resolve exec");
+            assert_eq!(
+                env_of(&command, "TMPDIR").as_deref(),
+                Some(expected),
+                "case {name}"
+            );
+        }
+    }
+
+    /// An exec that leaves `TMPDIR` alone runs `sqlite3` temp-file work
+    /// (temp tables, sort spills, `VACUUM`) under the stock default policy.
+    #[test]
+    fn exec_runs_sqlite_temp_files_under_default_policy() {
+        use crate::sandbox::linux::test_support::{
+            SQLITE_TEMP_FILE_WORKLOAD_OUTPUT, sqlite_temp_file_workload, sqlite3,
+            under_restrictive_default_policy,
+        };
+        let Some(sqlite3) = sqlite3() else {
+            eprintln!("skipping: no sqlite3 CLI under /usr/bin or /bin");
+            return;
+        };
+        let workdir = tempfile::tempdir().unwrap();
+        let mut command = executor()
+            .command(&ExecSpec {
+                program: sqlite3.to_string(),
+                args: vec![
+                    "-bail".to_string(),
+                    workdir.path().join("workload.db").display().to_string(),
+                    sqlite_temp_file_workload(),
+                ],
+                shell: None,
+                runtime_helper: None,
+                env: Vec::new(),
+                workdir: Some(workdir.path().display().to_string()),
+                pty: false,
+            })
+            .expect("resolve exec");
+        let Some(output) = under_restrictive_default_policy(workdir.path(), move || {
+            command.output().expect("run sqlite3")
+        }) else {
+            eprintln!("skipping: Landlock ABI v3 is unavailable");
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "sqlite3 failed under the default policy: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            SQLITE_TEMP_FILE_WORKLOAD_OUTPUT
+        );
     }
 
     #[tokio::test]
@@ -1351,6 +1519,91 @@ mod tests {
             BoundaryExitStatus::Exited(0)
         );
         assert_eq!(runtime.registered_process_group_count(), 0);
+    }
+
+    /// A failed spawn must return promptly with the Landlock report drain
+    /// already run. Every spawn surface drains through
+    /// `LandlockReportPipe::spawn_and_drain`, which drops the parent's write
+    /// end and drains on both spawn outcomes before the error is mapped, so
+    /// the error path cannot stall on a never-EOF pipe (a drain that never
+    /// drops the parent's write end blocks forever). Forcing a real
+    /// `restrict_self` degradation through this public
+    /// spawn API is not possible — the blocking seccomp filter used in the
+    /// landlock tests can only be installed in a forked child — so this pins
+    /// the closest observable contract: both spawn surfaces return the spawn
+    /// error instead of hanging. Each exec runs on a dedicated thread waited
+    /// with a channel timeout, so a stalled drain fails the test cleanly
+    /// instead of deadlocking the test runtime's shutdown.
+    #[test]
+    fn failed_exec_drains_the_landlock_report_pipe_before_returning() {
+        for pty in [false, true] {
+            let mut executor = executor();
+            // Best-effort Landlock over a real path, so the forked child
+            // prepares and enforces a ruleset before the exec failure.
+            let root = tempfile::tempdir().unwrap();
+            executor.policy.filesystem.read_only = vec![root.path().to_path_buf()];
+            executor.policy.landlock.compatibility =
+                openshell_core::policy::LandlockCompatibility::BestEffort;
+            let spec = ExecSpec {
+                program: "/definitely/missing/openshell-exec".to_string(),
+                args: vec![],
+                shell: None,
+                runtime_helper: None,
+                env: vec![],
+                workdir: None,
+                pty,
+            };
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build exec runtime");
+                let _ = result_tx.send(runtime.block_on(executor.exec(spec)));
+            });
+            let result = result_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("exec must return instead of stalling on the Landlock report pipe");
+            assert!(
+                matches!(result, Err(BackendError::Process(_))),
+                "the missing entrypoint must surface as the spawn error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_records_its_launch_and_exit() {
+        use openshell_sandbox_backend::boundary_protocol::{ExitStatusWire, ProcessEventKindWire};
+
+        let session = executor()
+            .exec(ExecSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exit 43".to_string()],
+                shell: None,
+                runtime_helper: None,
+                env: vec![],
+                workdir: None,
+                pty: false,
+            })
+            .await
+            .expect("spawn exec");
+        session.process.wait().await.unwrap();
+
+        let (events, _) =
+            crate::process_events::log().read(Some(0), usize::MAX, std::time::Duration::ZERO);
+        let exit = events
+            .iter()
+            .find(|event| event.kind == ProcessEventKindWire::Exited(ExitStatusWire::Exited(43)))
+            .expect("exit recorded");
+        let launch = events
+            .iter()
+            .find(|event| {
+                event.kind == ProcessEventKindWire::Launched && event.process == exit.process
+            })
+            .expect("launch recorded");
+        assert!(launch.sequence < exit.sequence);
+        assert_eq!(exit.process.parent_pid, std::process::id());
+        assert!(launch.executable.ends_with("sh"), "{}", launch.executable);
     }
 
     #[tokio::test]
